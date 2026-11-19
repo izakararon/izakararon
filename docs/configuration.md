@@ -43,7 +43,7 @@ createServer({
   baseDomain: null,    // Base domain for subdomains (e.g., "example.com")
   mashlib: false,      // Enable Mashlib data browser - local mode (default: false)
   mashlibCdn: false,   // Enable Mashlib data browser - CDN mode (default: false)
-  mashlibVersion: '2.0.0', // Mashlib version for CDN mode
+  mashlibVersion: '3.1.0', // Mashlib version for CDN mode
 });
 ```
 
@@ -146,7 +146,8 @@ Server: pub http://localhost:4443/alice/public/data.json  (on change)
 | `--mashlib` | Enable Mashlib (local mode) | false |
 | `--mashlib-cdn` | Enable Mashlib (CDN mode) | false |
 | `--mashlib-module <url>` | Enable ES module data browser from a URL | - |
-| `--mashlib-version <ver>` | Mashlib CDN version | 2.0.0 |
+| `--mashlib-version <ver>` | Mashlib CDN version | 3.1.0 |
+| `--panes <urls>` | Comma-separated pane module URLs the data browser loads at start-up | - |
 | `--solidos-ui` | Enable modern SolidOS UI (requires --mashlib) | false |
 | `--git` | Enable Git HTTP backend | false |
 | `--nostr` | Enable Nostr relay | false |
@@ -371,6 +372,14 @@ application authenticates and authorizes its own traffic, exactly like the
 built-in `/storage/` and `/db/` routes. Everything outside the declared
 prefixes keeps full WAC enforcement. Entries must start with `/` and be
 longer than `/`; anything else is ignored.
+
+A path under an app prefix that the application did **not** register is a
+404 inside the app's namespace
+([#611](https://github.com/JavaScriptSolidServer/JavaScriptSolidServer/issues/611)):
+the LDP handlers never read or write pod storage below an app path, since
+WAC has already been skipped there. Files an app wants served from the pod
+belong outside its prefix (for example `/public/apps/<name>/`), where WAC
+applies.
 
 Because the WAC hook is also what populates `request.webId`, requests under
 an app path never carry it — don't rely on `request.webId` in app handlers.

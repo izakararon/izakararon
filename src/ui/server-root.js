@@ -8,9 +8,7 @@
  * See issue #276.
  */
 
-import { existsSync, readFileSync } from 'fs';
-import { cp } from 'fs/promises';
-import { getDataRoot } from '../utils/url.js';
+import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import * as storage from '../storage/filesystem.js';
@@ -18,7 +16,7 @@ import { generatePublicReadAcl, serializeAcl } from '../wac/parser.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE_PATH = join(__dirname, 'server-root.html');
-const SEED_PATH = join(__dirname, '../../seed');
+
 /**
  * Read the landing page template and return it as an HTML string.
  *
@@ -78,13 +76,6 @@ export function decideRevealForRegisterStatus(status) {
  * @returns {Promise<{seededHtml: boolean, seededAcl: boolean, seededPageAcl: boolean}>}
  */
 export async function seedServerRoot(ctx = {}) {
-  if (existsSync(SEED_PATH)) {
-    await cp(SEED_PATH, getDataRoot(), {
-      recursive: true,
-      force: false,
-      errorOnExist: false
-    });
-  }
   let seededHtml = false;
   let seededAcl = false;
   let seededPageAcl = false;

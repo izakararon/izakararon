@@ -1,17 +1,19 @@
-
 import Fastify from 'fastify';
 import sjson from 'secure-json-parse';
 import rateLimit from '@fastify/rate-limit';
+import websocket from '@fastify/websocket';
 import { readFile } from 'fs/promises';
 import { readFileSync } from 'fs';
+import { normalizePanes, PANE_LOADER_PATH } from './mashlib/index.js';
 import { STATUS_CODES } from 'node:http';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { handleGet, handleHead, handlePut, handleDelete, handleOptions, handlePatch } from './handlers/resource.js';
+import { parsePatch, isInsertOnly } from './patch/quads.js';
 import { handlePost, handleCreatePod, createPodStructure } from './handlers/container.js';
 import * as storage from './storage/filesystem.js';
 import { getCorsHeaders } from './ldp/headers.js';
-import { authorize, handleUnauthorized } from './auth/middleware.js';
+import { authorize, handleUnauthorized, buildResourceUrl } from './auth/middleware.js';
 import { notificationsPlugin } from './notifications/index.js';
 import { startFileWatcher } from './notifications/events.js';
 import { idpPlugin } from './idp/index.js';
@@ -33,6 +35,7 @@ import { webrtcPlugin } from './webrtc/index.js';
 import { tunnelPlugin } from './tunnel/index.js';
 import { terminalPlugin } from './terminal/index.js';
 import { registerErrorHandler } from './utils/error-handler.js';
+import { findForbiddenDotfile } from './utils/dotfiles.js';
 import { seedServerRoot } from './ui/server-root.js';
 import { assertProvisionKeysCompatible } from './keys/provision.js';
 
@@ -85,6 +88,8 @@ export function createServer(options = {}) {
   const mashlibCdn = options.mashlibCdn ?? false;
   const mashlibEnabled = mashlibCdn || !!mashlibModule;
   const mashlibVersion = options.mashlibVersion ?? '2.0.0';
+  // Panes loaded by the data browser page at start-up (#652). OFF by default.
+  const panes = normalizePanes(options.panes);
   // Git HTTP backend is OFF by default - enables clone/push via git protocol
   const gitEnabled = options.git ?? false;
   // CORS proxy (#378) — OFF by default. Numeric settings get the
@@ -332,6 +337,8 @@ export function createServer(options = {}) {
   fastify.decorateRequest('connegEnabled', null);
   fastify.decorateRequest('notificationsEnabled', null);
   fastify.decorateRequest('idpEnabled', null);
+  // read by the NIP-98 verifier: the lenient git rules apply only while git is on (#643)
+  fastify.decorate('gitEnabled', gitEnabled);
   fastify.decorateRequest('subdomainsEnabled', null);
   fastify.decorateRequest('baseDomain', null);
   fastify.decorateRequest('podName', null);
@@ -339,6 +346,7 @@ export function createServer(options = {}) {
   fastify.decorateRequest('mashlibCdn', null);
   fastify.decorateRequest('mashlibVersion', null);
   fastify.decorateRequest('mashlibModule', null);
+  fastify.decorateRequest('panes', null);
   fastify.decorateRequest('defaultQuota', null);
   fastify.decorateRequest('provisionKeys', null);
   fastify.decorateRequest('config', null);
@@ -355,6 +363,7 @@ export function createServer(options = {}) {
     request.mashlibCdn = mashlibCdn;
     request.mashlibVersion = mashlibVersion;
     request.mashlibModule = mashlibModule;
+    request.panes = panes;
     request.defaultQuota = defaultQuota;
     request.provisionKeys = provisionKeysEnabled;
     request.config = { public: options.public, readOnly: options.readOnly };
@@ -391,6 +400,21 @@ export function createServer(options = {}) {
       contentLength: reply.getHeader('content-length') || undefined,
     }, `${request.method} ${request.url} ${reply.statusCode} ${Math.round(reply.elapsedTime)}ms`);
   });
+
+  // @fastify/websocket must be registered exactly once, here at the root.
+  // Every registration adds an 'upgrade' listener to the one shared HTTP
+  // server, and the websocketServer decorator it sets is scoped to the
+  // registering context, so a child plugin's `if (!fastify.websocketServer)`
+  // guard cannot see a sibling plugin's registration. Registering at the root
+  // makes the decorator visible to all children, so each guard below skips
+  // and the server keeps a single listener. With one listener per feature,
+  // every upgrade logged N-1 spurious "websocket upgrade failed" warnings
+  // (ERR_HTTP_SOCKET_ASSIGNED) — see #545.
+  const websocketNeeded = notificationsEnabled || liveReloadEnabled || nostrEnabled
+    || webrtcEnabled || terminalEnabled || tunnelEnabled || pluginEntries.length > 0;
+  if (websocketNeeded) {
+    fastify.register(websocket);
+  }
 
   // Register WebSocket notifications plugin if enabled (or live reload needs it)
   if (notificationsEnabled || liveReloadEnabled) {
@@ -555,7 +579,6 @@ export function createServer(options = {}) {
   // Security: Block access to dotfiles except allowed Solid-specific ones
   // This prevents exposure of .git/, .env, .htpasswd, etc.
   // Git protocol requests bypass this check when git is enabled
-  const ALLOWED_DOTFILES = ['.well-known', '.acl', '.meta', '.pods', '.notifications', '.account'];
   fastify.addHook('onRequest', async (request, reply) => {
     // Allow git protocol requests through when git is enabled
     if (gitEnabled && isGitRequest(request.url)) {
@@ -593,14 +616,18 @@ export function createServer(options = {}) {
     // legitimate proxy requests for upstream URLs that happen to
     // contain dotfile-like path segments. The dotfile guard is about
     // *this* pod's filesystem, not what the URL looks like.
-    const segments = request.url.split('?')[0].split('/');
-    const hasForbiddenDotfile = segments.some(seg =>
-      seg.startsWith('.') &&
-      seg.length > 1 &&
-      !ALLOWED_DOTFILES.includes(seg)
-    );
+    //
+    // Segments are percent-decoded before the check, the same way the
+    // storage lookup decodes them (#639): `%2Egit` is `.git` on disk.
+    // A path that cannot be decoded is refused rather than passed on.
+    let forbidden;
+    try {
+      forbidden = findForbiddenDotfile(urlNoQuery);
+    } catch (err) {
+      return reply.code(400).send({ error: 'Bad Request', message: err.message });
+    }
 
-    if (hasForbiddenDotfile) {
+    if (forbidden) {
       return reply.code(403).send({ error: 'Forbidden', message: 'Dotfile access is not allowed' });
     }
   });
@@ -610,6 +637,17 @@ export function createServer(options = {}) {
   if (gitEnabled) {
     fastify.addHook('preHandler', async (request, reply) => {
       if (!isGitRequest(request.url)) {
+        return;
+      }
+
+      // App plugins own their prefix (#206, #616): a plugin that serves git
+      // smart-HTTP under its mount (the forge at /forge/<owner>/<name>.git)
+      // does its own authorization and runs its own backend. Core's git lane
+      // is for the pod's repos; a git-looking URL below an app path falls
+      // through to the plugin, exactly as the WAC hook and the dotfile guard
+      // already defer to appPaths. Read per request: activation pushes entries.
+      const urlNoQuery = request.url.split('?')[0];
+      if (appPaths.some(p => urlNoQuery === p || urlNoQuery.startsWith(p + '/'))) {
         return;
       }
 
@@ -753,6 +791,19 @@ export function createServer(options = {}) {
     const accept = request.headers.accept || '';
     const wantsAP = accept.includes('activity+json') || accept.includes('ld+json; profile="https://www.w3.org/ns/activitystreams"');
     const isProfileAP = activitypubEnabled && wantsAP && (request.url === '/profile/card.jsonld' || request.url.startsWith('/profile/card.jsonld?'));
+    // An app-owned subtree (appPaths from createServer or a plugin prefix,
+    // #582; reservePath claims, #602) skips WAC because the app owns auth
+    // there. The LDP wildcards ('/*') sit beneath every app route, so a
+    // path the app did NOT register would otherwise fall through to pod
+    // storage with WAC already skipped: an unauthenticated read or write
+    // (#611). Mark the request; the wildcard handlers answer 404 for it,
+    // and OPTIONS answers a bare 204 without a storage lookup. This check
+    // runs before the generic OPTIONS skip below so preflights are marked.
+    if (appPaths.some(p => request.url === p || request.url.startsWith(p + '/') || request.url.startsWith(p + '?')) ||
+        appPathPatterns.some(m => m.methods.has(request.method) && m.re.test(request.url))) {
+      request.appPathExempt = true;
+      return;
+    }
     if (request.url === '/.pods' ||
         request.url === '/.notifications' ||
         request.method === 'OPTIONS' ||
@@ -772,13 +823,26 @@ export function createServer(options = {}) {
         (webrtcEnabled && (request.url === webrtcPath || request.url.startsWith(webrtcPath + '?'))) ||
         (terminalEnabled && (request.url === '/.terminal' || request.url.startsWith('/.terminal?'))) ||
         (tunnelEnabled && (request.url === tunnelPath || request.url.startsWith(tunnelPath + '?') || request.url.startsWith('/tunnel/'))) ||
-        appPaths.some(p => request.url === p || request.url.startsWith(p + '/') || request.url.startsWith(p + '?')) ||
-        appPathPatterns.some(m => m.methods.has(request.method) && m.re.test(request.url)) ||
         mashlibPaths.some(p => request.url === p || request.url.startsWith(p + '.'))) {
       return;
     }
 
-    const { authorized, webId, wacAllow, authError, paymentRequired, paid, balance, currency } = await authorize(request, reply);
+    // A PATCH that only adds triples (no deletes, no where clause) needs
+    // acl:Append, not acl:Write: Solid Protocol §Writing Resources. This is
+    // what lets a chat room grant the public Append so anyone can post but
+    // nobody can rewrite or remove what others wrote.
+    const authOptions = {};
+    if (request.method === 'PATCH') {
+      try {
+        const body = Buffer.isBuffer(request.body) ? request.body.toString() : String(request.body ?? '');
+        const parsed = parsePatch(body, request.headers['content-type'] || '', buildResourceUrl(request, request.url.split('?')[0]));
+        request.parsedPatch = parsed;
+        if (isInsertOnly(parsed)) authOptions.requiredMode = AccessMode.APPEND;
+      } catch {
+        // Malformed patches are reported by the handler; authorize as Write.
+      }
+    }
+    const { authorized, webId, wacAllow, authError, paymentRequired, paid, balance, currency } = await authorize(request, reply, authOptions);
 
     // Store webId and wacAllow on request for handlers to use
     request.webId = webId;
@@ -810,13 +874,9 @@ export function createServer(options = {}) {
   // Pod creation endpoint with rate limiting
   // Limit: 1 pod per IP per day to prevent resource exhaustion and namespace squatting
   // Disabled in single-user mode
-  if (singleUser || inviteOnly) {
+  if (singleUser) {
     fastify.post('/.pods', async (request, reply) => {
-      return reply.code(403).send({
-        error: 'Forbidden',
-        message: singleUser
-        ? 'Pod creation disabled in single-user mode'        : 'Pod creation disabled in invite-only mode; register via /idp/register with an invite code'
-      });
+      return reply.code(403).send({ error: 'Forbidden', message: 'Pod creation disabled in single-user mode' });
     });
   } else {
     fastify.post('/.pods', {
@@ -833,7 +893,9 @@ export function createServer(options = {}) {
   // Mashlib CDN mode: redirect chunk requests to CDN
   if (mashlibEnabled && mashlibCdn) {
     const cdnBase = `https://unpkg.com/mashlib@${mashlibVersion}/dist`;
-    const chunkPattern = /^\/\d+\.mashlib\.min\.js(\.map)?$/;
+    // Lazy chunks are requested from the pod. mashlib 2.x names them
+    // 841.mashlib.min.js; 3.x names them 799.js, 410.js (#654).
+    const chunkPattern = /^\/\d+(\.mashlib\.min)?\.js(\.map)?$/;
 
     fastify.addHook('onRequest', async (request, reply) => {
       if (chunkPattern.test(request.url)) {
@@ -902,6 +964,9 @@ export function createServer(options = {}) {
     // identity. GET/HEAD reach the LDP layer normally and serve the
     // file written by --provision-keys.
     '/.well-known/nostr.json',
+    // The pane loader (#652) is served from the package, never from
+    // storage; writes to its path are refused for the same reason.
+    PANE_LOADER_PATH,
   ]) {
     fastify.put(pat, methodNotAllowed);
     fastify.post(pat, methodNotAllowed);
@@ -925,17 +990,48 @@ export function createServer(options = {}) {
     });
   }
 
+  // The pane loader (#652): one static file from the package, served only
+  // when a data browser page can ask for it. Registered as a literal route
+  // so it wins over the LDP wildcard below; Fastify derives HEAD from GET.
+  // The page asks for it with ?v=<package version>, so it can be cached.
+  if (mashlibEnabled && panes.length) {
+    const paneLoaderSource = readFileSync(join(__dirname, 'mashlib', 'pane-loader.js'), 'utf8');
+    fastify.get(PANE_LOADER_PATH, async (request, reply) => reply
+      .header('Content-Type', 'text/javascript; charset=utf-8')
+      .header('Cache-Control', 'public, max-age=3600')
+      .send(paneLoaderSource));
+  }
+
   // LDP routes - using wildcard routing
   // Read operations - no rate limit (handled by bodyLimit)
-  fastify.get('/*', handleGet);
-  fastify.head('/*', handleHead);
-  fastify.options('/*', handleOptions);
+  // The LDP wildcards never serve an app-owned subtree (#611): a request
+  // the WAC hook exempted as app-owned (request.appPathExempt) reaches
+  // these only because the app registered no route for it, so it is a 404
+  // inside the app's namespace, not a storage read or write.
+  const notAppRoute = async (request, reply) => {
+    if (!request.appPathExempt) return;
+    reply.code(404).send({ error: 'Not Found', message: 'no route in application namespace' });
+    return reply;
+  };
+  fastify.get('/*', { preHandler: notAppRoute }, handleGet);
+  fastify.head('/*', { preHandler: notAppRoute }, handleHead);
+  // A preflight under an app path must keep answering 204 (the CORS
+  // headers are already set by the onRequest hook) or browsers cannot
+  // call an app route that registered no OPTIONS handler. But it must not
+  // run handleOptions, whose storage.stat and Link headers would disclose
+  // whether something exists in pod storage below the prefix.
+  const appOptions = async (request, reply) => {
+    if (!request.appPathExempt) return;
+    reply.code(204).send();
+    return reply;
+  };
+  fastify.options('/*', { preHandler: appOptions }, handleOptions);
 
   // Write operations - rate limited
-  fastify.put('/*', writeRateLimit, handlePut);
-  fastify.delete('/*', writeRateLimit, handleDelete);
-  fastify.post('/*', writeRateLimit, handlePost);
-  fastify.patch('/*', writeRateLimit, handlePatch);
+  fastify.put('/*', { ...writeRateLimit, preHandler: notAppRoute }, handlePut);
+  fastify.delete('/*', { ...writeRateLimit, preHandler: notAppRoute }, handleDelete);
+  fastify.post('/*', { ...writeRateLimit, preHandler: notAppRoute }, handlePost);
+  fastify.patch('/*', { ...writeRateLimit, preHandler: notAppRoute }, handlePatch);
 
   // Root route
   fastify.get('/', handleGet);

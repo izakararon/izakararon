@@ -9,5 +9,6 @@
   "inviteOnly": true,
   "subdomain": false,
   "provisionKeys": true,
-  "mashlibCdn": false
+  "mashlibCdn": false,
+  "webrtc": true
 }
